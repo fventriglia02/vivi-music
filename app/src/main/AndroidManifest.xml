@@ -224,6 +224,12 @@
                 android:resource="@xml/provider_paths" />
         </provider>
 
+        <provider
+            android:name=".playback.AutoArtworkProvider"
+            android:authorities="${applicationId}.autoartwork"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
         <activity
             android:name="com.yalantis.ucrop.UCropActivity"
             android:exported="false"

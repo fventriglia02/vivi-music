@@ -1196,6 +1196,18 @@ interface DatabaseDao {
     fun events(): Flow<List<EventWithSong>>
 
     @Transaction
+    @SuppressWarnings(RoomWarnings.QUERY_MISMATCH)
+    @Query(
+        """
+        SELECT song.* FROM song
+        JOIN (SELECT songId, MAX(rowId) AS lastEvent FROM event GROUP BY songId ORDER BY lastEvent DESC LIMIT :limit) AS recent
+        ON song.id = recent.songId
+        ORDER BY recent.lastEvent DESC
+        """,
+    )
+    fun recentlyPlayedSongs(limit: Int): Flow<List<Song>>
+
+    @Transaction
     @Query("SELECT * FROM event ORDER BY rowId ASC LIMIT 1")
     fun firstEvent(): Flow<EventWithSong?>
 
