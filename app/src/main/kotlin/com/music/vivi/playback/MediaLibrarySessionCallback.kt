@@ -9,6 +9,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.DrawableRes
 import androidx.core.net.toUri
 import androidx.media3.common.C
@@ -35,14 +36,22 @@ import com.music.innertube.models.PlaylistItem
 import com.music.innertube.models.SongItem
 import com.music.innertube.models.filterExplicit
 import com.music.innertube.models.filterVideoSongs
+import com.music.innertube.models.filterYoutubeShorts
 import com.music.vivi.R
 import com.music.vivi.constants.HideExplicitKey
 import com.music.vivi.constants.HideVideoSongsKey
+import com.music.vivi.constants.HideYoutubeShortsKey
 import com.music.vivi.constants.MediaSessionConstants
+import com.music.vivi.constants.PauseSearchHistoryKey
+import com.music.vivi.constants.QuickPicks
+import com.music.vivi.constants.QuickPicksKey
 import com.music.vivi.constants.SongSortType
 import com.music.vivi.db.MusicDatabase
 import com.music.vivi.db.entities.PlaylistEntity
+import com.music.vivi.db.entities.SearchHistory
 import com.music.vivi.db.entities.Song
+import com.music.vivi.extensions.filterVideoSongs
+import com.music.vivi.extensions.toEnum
 import com.music.vivi.extensions.toMediaItem
 import com.music.vivi.extensions.toggleRepeatMode
 import com.music.vivi.models.toMediaMetadata
@@ -57,7 +66,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -73,6 +86,10 @@ constructor(
     var toggleLike: () -> Unit = {}
     var toggleStartRadio: () -> Unit = {}
     var toggleLibrary: () -> Unit = {}
+
+    private val recommendedMutex = Mutex()
+    private var recommendedCache: List<RecommendedFolder>? = null
+    private var recommendedLoadedAt = 0L
 
     override fun onConnect(
         session: MediaSession,
@@ -190,6 +207,12 @@ constructor(
                 when (parentId) {
                     MusicService.ROOT -> rootChildren()
 
+                    MusicService.RECOMMENDED -> recommendedFolders().map { it.toBrowsableMediaItem() }
+
+                    MusicService.RECENT_SEARCH -> database.searchHistory().first().map {
+                        recentSearchMediaItem(it.query)
+                    }
+
                     MusicService.SONG -> database.songsByCreateDateAsc().first()
                         .map { it.toMediaItem(parentId) }
 
@@ -251,6 +274,17 @@ constructor(
 
                     else ->
                         when {
+                            parentId.startsWith("${MusicService.RECOMMENDED}/") -> {
+                                val folderId = parentId.removePrefix("${MusicService.RECOMMENDED}/")
+                                recommendedFolders().firstOrNull { it.id == folderId }?.let { folder ->
+                                    folder.playlists.map { it.toBrowsableMediaItem() } +
+                                        folder.songs.map { it.toBrowseItem(parentId) }
+                                } ?: emptyList()
+                            }
+
+                            parentId.startsWith("${MusicService.RECENT_SEARCH}/") ->
+                                searchMediaItems(parentId.removePrefix("${MusicService.RECENT_SEARCH}/"))
+
                             parentId.startsWith("${MusicService.ARTIST}/") ->
                                 database.artistSongsByCreateDateAsc(parentId.removePrefix("${MusicService.ARTIST}/"))
                                     .first().map {
@@ -340,6 +374,14 @@ constructor(
         query: String,
         params: MediaLibraryService.LibraryParams?
     ): ListenableFuture<LibraryResult<Void>> {
+        val trimmedQuery = query.trim()
+        if (trimmedQuery.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                if (!context.dataStore.get(PauseSearchHistoryKey, false)) {
+                    database.query { insert(SearchHistory(query = trimmedQuery)) }
+                }
+            }
+        }
         session.notifySearchResultChanged(browser, query, 1, params)
         return Futures.immediateFuture(LibraryResult.ofVoid())
     }
@@ -358,75 +400,78 @@ constructor(
             }
 
             try {
-                val searchResults = mutableListOf<MediaItem>()
-
-                val localSongs = database.allSongs().first().filter { song ->
-                    song.song.title.contains(query, ignoreCase = true) ||
-                    song.artists.any { it.name.contains(query, ignoreCase = true) } ||
-                    song.album?.title?.contains(query, ignoreCase = true) == true
-                }
-                
-                val artistSongs = database.searchArtists(query).first().flatMap { artist ->
-                    database.artistSongsByCreateDateAsc(artist.id).first()
-                }
-                
-                val albumSongs = database.searchAlbums(query).first().flatMap { album ->
-                    database.albumSongs(album.id).first()
-                }
-                
-                val playlistSongs = database.searchPlaylists(query).first().flatMap { playlist ->
-                    database.playlistSongs(playlist.id).first().map { it.song }
-                }
-
-                val allLocalSongs = (localSongs + artistSongs + albumSongs + playlistSongs)
-                    .distinctBy { it.id }
-                
-                allLocalSongs.forEach { song ->
-                    searchResults.add(song.toMediaItem(
-                        path = "${MusicService.SEARCH}/$query",
-                        isPlayable = true,
-                        isBrowsable = false
-                    ))
-                }
-
-                try {
-                    val onlineResults = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
-                        .getOrNull()
-                        ?.items
-                        ?.filterIsInstance<SongItem>()
-                        ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
-                        ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
-                        ?.filter { onlineSong ->
-                            !allLocalSongs.any { localSong ->
-                                localSong.id == onlineSong.id ||
-                                (localSong.song.title.equals(onlineSong.title, ignoreCase = true) &&
-                                 localSong.artists.any { artist ->
-                                     onlineSong.artists.any {
-                                         it.name.equals(artist.name, ignoreCase = true)
-                                     }
-                                 })
-                            }
-                        } ?: emptyList()
-
-                    onlineResults.forEach { songItem ->
-                        try {
-                            database.query { insert(songItem.toMediaMetadata()) }
-                        } catch (e: Exception) {
-                        }
-                        
-                        searchResults.add(songItem.toMediaItem("${MusicService.SEARCH}/$query"))
-                    }
-                } catch (e: Exception) {
-                    reportException(e)
-                }
-                
-                LibraryResult.ofItemList(searchResults.paginate(page, pageSize), params.withContentStyleHints())
-                
+                LibraryResult.ofItemList(searchMediaItems(query).paginate(page, pageSize), params.withContentStyleHints())
             } catch (e: Exception) {
                 reportException(e)
                 LibraryResult.ofItemList(emptyList(), params.withContentStyleHints())
             }
         }
+    }
+
+    private suspend fun searchMediaItems(query: String): List<MediaItem> {
+        val searchResults = mutableListOf<MediaItem>()
+
+        val localSongs = database.allSongs().first().filter { song ->
+            song.song.title.contains(query, ignoreCase = true) ||
+            song.artists.any { it.name.contains(query, ignoreCase = true) } ||
+            song.album?.title?.contains(query, ignoreCase = true) == true
+        }
+
+        val artistSongs = database.searchArtists(query).first().flatMap { artist ->
+            database.artistSongsByCreateDateAsc(artist.id).first()
+        }
+
+        val albumSongs = database.searchAlbums(query).first().flatMap { album ->
+            database.albumSongs(album.id).first()
+        }
+
+        val playlistSongs = database.searchPlaylists(query).first().flatMap { playlist ->
+            database.playlistSongs(playlist.id).first().map { it.song }
+        }
+
+        val allLocalSongs = (localSongs + artistSongs + albumSongs + playlistSongs)
+            .distinctBy { it.id }
+
+        allLocalSongs.forEach { song ->
+            searchResults.add(song.toMediaItem(
+                path = "${MusicService.SEARCH}/$query",
+                isPlayable = true,
+                isBrowsable = false
+            ))
+        }
+
+        try {
+            val onlineResults = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
+                .getOrNull()
+                ?.items
+                ?.filterIsInstance<SongItem>()
+                ?.filterExplicit(context.dataStore.get(HideExplicitKey, false))
+                ?.filterVideoSongs(context.dataStore.get(HideVideoSongsKey, false))
+                ?.filter { onlineSong ->
+                    !allLocalSongs.any { localSong ->
+                        localSong.id == onlineSong.id ||
+                        (localSong.song.title.equals(onlineSong.title, ignoreCase = true) &&
+                         localSong.artists.any { artist ->
+                             onlineSong.artists.any {
+                                 it.name.equals(artist.name, ignoreCase = true)
+                             }
+                         })
+                    }
+                } ?: emptyList()
+
+            onlineResults.forEach { songItem ->
+                try {
+                    database.query { insert(songItem.toMediaMetadata()) }
+                } catch (e: Exception) {
+                }
+
+                searchResults.add(songItem.toMediaItem("${MusicService.SEARCH}/$query"))
+            }
+        } catch (e: Exception) {
+            reportException(e)
+        }
+
+        return searchResults
     }
 
     override fun onSetMediaItems(
@@ -623,6 +668,20 @@ constructor(
                     )
                 }
 
+                MusicService.RECOMMENDED -> {
+                    val folderId = path.getOrNull(1) ?: return@future defaultResult
+                    val songId = path.getOrNull(2) ?: return@future defaultResult
+                    val songs = recommendedFolders(allowStale = true)
+                        .firstOrNull { it.id == folderId }?.songs
+                        ?: return@future defaultResult
+
+                    MediaItemsWithStartPosition(
+                        songs,
+                        songs.indexOfFirst { it.mediaId == songId }.takeIf { it != -1 } ?: 0,
+                        C.TIME_UNSET
+                    )
+                }
+
                 else -> defaultResult
             }
         }
@@ -651,6 +710,22 @@ constructor(
         ).build()
 
     private fun rootChildren() = listOf(
+        browsableMediaItem(
+            MusicService.RECOMMENDED,
+            context.getString(R.string.recommended),
+            null,
+            drawableUri(R.drawable.discover_tune),
+            MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+            singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_GRID_ITEM,
+        ),
+        browsableMediaItem(
+            MusicService.RECENT_SEARCH,
+            context.getString(R.string.recent_searches),
+            null,
+            drawableUri(R.drawable.history),
+            MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+            singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_GRID_ITEM,
+        ),
         browsableMediaItem(
             MusicService.SONG,
             context.getString(R.string.songs),
@@ -691,6 +766,28 @@ constructor(
 
         return when (type) {
             MusicService.ROOT -> rootMediaItem()
+
+            MusicService.RECOMMENDED -> {
+                if (path.size == 1) {
+                    rootChildren().first { it.mediaId == MusicService.RECOMMENDED }
+                } else {
+                    val folder = recommendedFolders(allowStale = true).firstOrNull { it.id == path[1] }
+                    if (path.size == 2) {
+                        folder?.toBrowsableMediaItem()
+                    } else {
+                        folder?.songs?.firstOrNull { it.mediaId == path.last() }
+                            ?.toBrowseItem("${MusicService.RECOMMENDED}/${path[1]}")
+                    }
+                }
+            }
+
+            MusicService.RECENT_SEARCH -> {
+                if (path.size == 1) {
+                    rootChildren().first { it.mediaId == MusicService.RECENT_SEARCH }
+                } else {
+                    recentSearchMediaItem(mediaId.removePrefix("${MusicService.RECENT_SEARCH}/"))
+                }
+            }
 
             MusicService.SONG -> {
                 if (path.size == 1) {
@@ -865,6 +962,139 @@ constructor(
         singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
     )
 
+    private class RecommendedFolder(
+        val id: String,
+        val title: String,
+        val subtitle: String?,
+        val artworkUri: Uri?,
+        val songs: List<MediaItem>,
+        val playlists: List<PlaylistItem>,
+    )
+
+    /**
+     * Mirrors the app's home screen: local quick picks followed by the YouTube Music home sections.
+     * The result is cached so the list the user browses is the one that gets queued on playback.
+     */
+    private suspend fun recommendedFolders(allowStale: Boolean = false): List<RecommendedFolder> =
+        recommendedMutex.withLock {
+            val cached = recommendedCache
+            val isFresh = SystemClock.elapsedRealtime() - recommendedLoadedAt < RECOMMENDED_TTL_MS
+            if (cached != null && (allowStale || isFresh)) return@withLock cached
+
+            val folders = withContext(Dispatchers.IO) { loadRecommendedFolders() }
+            if (folders.isNotEmpty()) {
+                recommendedCache = folders
+                recommendedLoadedAt = SystemClock.elapsedRealtime()
+            }
+            folders.ifEmpty { cached.orEmpty() }
+        }
+
+    private suspend fun loadRecommendedFolders(): List<RecommendedFolder> {
+        val hideExplicit = context.dataStore.get(HideExplicitKey, false)
+        val hideVideoSongs = context.dataStore.get(HideVideoSongsKey, false)
+        val hideYoutubeShorts = context.dataStore.get(HideYoutubeShortsKey, false)
+        val folders = mutableListOf<RecommendedFolder>()
+
+        val quickPicks = localQuickPicks(hideVideoSongs)
+        if (quickPicks.isNotEmpty()) {
+            folders += RecommendedFolder(
+                id = QUICK_PICKS_FOLDER_ID,
+                title = context.getString(R.string.quick_picks),
+                subtitle = null,
+                artworkUri = quickPicks.firstOrNull()?.song?.thumbnailUrl?.toUri(),
+                songs = quickPicks.map { it.toMediaItem() },
+                playlists = emptyList(),
+            )
+        }
+
+        try {
+            YouTube.home().getOrNull()?.sections.orEmpty().forEachIndexed { index, section ->
+                val items = section.items
+                    .filterExplicit(hideExplicit)
+                    .filterVideoSongs(hideVideoSongs)
+                    .filterYoutubeShorts(hideYoutubeShorts)
+                val songs = items.filterIsInstance<SongItem>().map { it.toMediaItem() }
+                val playlists = items.filterIsInstance<PlaylistItem>()
+                if (songs.isNotEmpty() || playlists.isNotEmpty()) {
+                    folders += RecommendedFolder(
+                        id = "$HOME_SECTION_FOLDER_PREFIX$index",
+                        title = section.title,
+                        subtitle = section.label,
+                        artworkUri = section.thumbnail?.toUri(),
+                        songs = songs,
+                        playlists = playlists,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            reportException(e)
+        }
+
+        return folders
+    }
+
+    private suspend fun localQuickPicks(hideVideoSongs: Boolean): List<Song> =
+        when (context.dataStore.data.first()[QuickPicksKey].toEnum(QuickPicks.QUICK_PICKS)) {
+            QuickPicks.QUICK_PICKS ->
+                (
+                    database.quickPicks().first().filterVideoSongs(hideVideoSongs) +
+                        database.forgottenFavorites().first().filterVideoSongs(hideVideoSongs).take(8)
+                    )
+                    .distinctBy { it.id }
+                    .shuffled()
+                    .take(QUICK_PICKS_SIZE)
+                    .ifEmpty {
+                        database.likedSongsByCreateDateAsc().first()
+                            .filterVideoSongs(hideVideoSongs).shuffled().take(QUICK_PICKS_SIZE)
+                    }
+                    .ifEmpty {
+                        val fromTimeStamp = System.currentTimeMillis() - 365L * 24 * 60 * 60 * 1000
+                        database.mostPlayedSongs(fromTimeStamp, limit = QUICK_PICKS_SIZE).first()
+                            .filterVideoSongs(hideVideoSongs).shuffled().take(QUICK_PICKS_SIZE)
+                    }
+                    .ifEmpty {
+                        database.songsByCreateDateAsc().first()
+                            .filterVideoSongs(hideVideoSongs).shuffled().take(QUICK_PICKS_SIZE)
+                    }
+
+            QuickPicks.LAST_LISTEN -> {
+                val lastSong = database.events().first().firstOrNull()?.song
+                if (lastSong != null && database.hasRelatedSongs(lastSong.id)) {
+                    database.getRelatedSongs(lastSong.id).first()
+                        .filterVideoSongs(hideVideoSongs).shuffled().take(QUICK_PICKS_SIZE)
+                } else {
+                    emptyList()
+                }
+            }
+        }
+
+    private fun RecommendedFolder.toBrowsableMediaItem() = browsableMediaItem(
+        "${MusicService.RECOMMENDED}/$id",
+        title,
+        subtitle,
+        artworkUri,
+        MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+        singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+    )
+
+    private fun recentSearchMediaItem(query: String) = browsableMediaItem(
+        "${MusicService.RECENT_SEARCH}/$query",
+        query,
+        null,
+        drawableUri(R.drawable.search),
+        MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+        singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_LIST_ITEM,
+    )
+
+    private fun MediaItem.toBrowseItem(path: String) = MediaItem.Builder()
+        .setMediaId("$path/$mediaId")
+        .setMediaMetadata(
+            mediaMetadata.buildUpon()
+                .setExtras(playableMediaItemExtras())
+                .build()
+        )
+        .build()
+
     private fun shuffleMediaItem(parentId: String) = MediaItem.Builder()
         .setMediaId("$parentId/${MusicService.SHUFFLE_ACTION}")
         .setMediaMetadata(
@@ -991,5 +1221,12 @@ constructor(
         if (fromIndex >= size) return emptyList()
 
         return subList(fromIndex.toInt(), minOf(fromIndex.toInt() + pageSize, size))
+    }
+
+    private companion object {
+        const val QUICK_PICKS_FOLDER_ID = "quick_picks"
+        const val HOME_SECTION_FOLDER_PREFIX = "section_"
+        const val QUICK_PICKS_SIZE = 20
+        const val RECOMMENDED_TTL_MS = 10 * 60 * 1000L
     }
 }

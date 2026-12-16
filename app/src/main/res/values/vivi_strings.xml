@@ -1369,4 +1369,8 @@
     <string name="update_channel_beta_info">Stable releases are tested for everyday use. Beta releases give early access to new features, though they may contain bugs or unfinished changes.</string>
     <string name="update_preferences_manual">Manual</string>
     <string name="update_preferences_automatic">Automatic</string>
+
+    <!-- Android Auto -->
+    <string name="recommended">Recommended</string>
+    <string name="recent_searches">Recent searches</string>
 </resources>
