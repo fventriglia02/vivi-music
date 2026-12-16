@@ -94,12 +94,14 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
@@ -131,6 +133,11 @@ constructor(
     // Online songs shown while browsing, so a tap can show the song right away while its radio loads.
     private val knownSongs = LruCache<String, SongItem>(KNOWN_SONGS_SIZE)
     private var recentObserverJob: Job? = null
+
+    // Search state is only touched on the main thread (session callbacks and [scope]).
+    private var pendingSearch: String? = null
+    private var searchSaveJob: Job? = null
+    private var lastSavedSearch: Pair<String, Long>? = null
 
     override fun onConnect(
         session: MediaSession,
@@ -244,6 +251,8 @@ constructor(
         params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
         if (parentId == MusicService.RECENT) observeRecent(session)
+        // Opening a detail page (album, artist, playlist...) also confirms a pending search.
+        if ('/' in parentId) commitPendingSearch()
         return scope.future(Dispatchers.IO) {
             val children = try {
                 childrenOf(parentId)
@@ -293,14 +302,50 @@ constructor(
     ): ListenableFuture<LibraryResult<Void>> {
         val trimmedQuery = query.trim()
         if (trimmedQuery.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) {
-                if (!context.dataStore.getAsync(PauseSearchHistoryKey, false)) {
-                    database.query { insert(SearchHistory(query = trimmedQuery)) }
-                }
+            pendingSearch = trimmedQuery
+            searchSaveJob?.cancel()
+            searchSaveJob = scope.launch {
+                delay(SEARCH_SAVE_DELAY_MS)
+                commitPendingSearch()
             }
         }
         session.notifySearchResultChanged(browser, query, 1, params)
         return Futures.immediateFuture(LibraryResult.ofVoid())
+    }
+
+    /**
+     * Android Auto runs a search for every typed character, so only the final query is stored:
+     * the one the user picks a result from, or the one left unchanged for [SEARCH_SAVE_DELAY_MS].
+     * A partial query saved moments earlier while typing slowly is replaced by the longer one.
+     */
+    private fun commitPendingSearch() {
+        val query = pendingSearch ?: return
+        pendingSearch = null
+        searchSaveJob?.cancel()
+        val now = SystemClock.elapsedRealtime()
+        val superseded = lastSavedSearch
+            ?.takeIf { (saved, savedAt) ->
+                now - savedAt < SEARCH_SESSION_MS &&
+                    saved != query &&
+                    (query.startsWith(saved, ignoreCase = true) || saved.startsWith(query, ignoreCase = true))
+            }?.first
+        lastSavedSearch = query to now
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (context.dataStore.getAsync(PauseSearchHistoryKey, false)) return@launch
+                val stale = superseded?.let { saved ->
+                    database.searchHistory(saved).first().firstOrNull { it.query == saved }
+                }
+                database.query {
+                    stale?.let { delete(it) }
+                    insert(SearchHistory(query = query))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportException(e)
+            }
+        }
     }
 
     override fun onGetSearchResult(
@@ -334,8 +379,9 @@ constructor(
         mediaItems: MutableList<MediaItem>,
         startIndex: Int,
         startPositionMs: Long,
-    ): ListenableFuture<MediaItemsWithStartPosition> =
-        scope.future {
+    ): ListenableFuture<MediaItemsWithStartPosition> {
+        commitPendingSearch()
+        return scope.future {
             val defaultResult = MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs)
             val item = mediaItems.firstOrNull() ?: return@future defaultResult
             val result = try {
@@ -351,8 +397,28 @@ constructor(
                 reportException(e)
                 null
             }
+            result?.let { prefetchArtwork(mediaSession, it) }
             result ?: defaultResult
         }
+    }
+
+    /**
+     * Media3 publishes the new title right away but loads the artwork bitmap afterwards, so Android Auto
+     * keeps showing the previous cover meanwhile. Warming the image cache makes that load near-instant.
+     */
+    private suspend fun prefetchArtwork(session: MediaSession, result: MediaItemsWithStartPosition) {
+        val item = result.mediaItems.getOrNull(result.startIndex) ?: return
+        val future = session.bitmapLoader.loadBitmapFromMetadata(item.mediaMetadata) ?: return
+        withTimeoutOrNull(ARTWORK_PREFETCH_TIMEOUT_MS) {
+            try {
+                future.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
 
     // region Browse tree
 
@@ -1436,6 +1502,9 @@ constructor(
         const val KNOWN_SONGS_SIZE = 500
         const val PRELOAD_APPLY_TIMEOUT_MS = 5_000L
         const val PRELOAD_POLL_MS = 50L
+        const val SEARCH_SAVE_DELAY_MS = 3_000L
+        const val SEARCH_SESSION_MS = 60_000L
+        const val ARTWORK_PREFETCH_TIMEOUT_MS = 1_000L
         const val EXPLORE_GROUP_SIZE = 12
         const val MOODS_SIZE = 40
         const val CHARTS_GROUP_SIZE = 12
