@@ -37,6 +37,7 @@ import com.music.innertube.models.SongItem
 import com.music.innertube.models.filterExplicit
 import com.music.innertube.models.filterVideoSongs
 import com.music.innertube.models.filterYoutubeShorts
+import com.music.innertube.utils.completed
 import com.music.vivi.R
 import com.music.vivi.constants.HideExplicitKey
 import com.music.vivi.constants.HideVideoSongsKey
@@ -1007,24 +1008,65 @@ constructor(
             )
         }
 
+        val forgottenFavorites = database.forgottenFavorites().first().filterVideoSongs(hideVideoSongs)
+        if (forgottenFavorites.isNotEmpty()) {
+            folders += RecommendedFolder(
+                id = FORGOTTEN_FAVORITES_FOLDER_ID,
+                title = context.getString(R.string.forgotten_favorites),
+                subtitle = null,
+                artworkUri = forgottenFavorites.first().song.thumbnailUrl?.toUri(),
+                songs = forgottenFavorites.map { it.toMediaItem() },
+                playlists = emptyList(),
+            )
+        }
+
         try {
-            YouTube.home().getOrNull()?.sections.orEmpty().forEachIndexed { index, section ->
-                val items = section.items
-                    .filterExplicit(hideExplicit)
-                    .filterVideoSongs(hideVideoSongs)
+            if (YouTube.cookie != null) {
+                val accountPlaylists = YouTube.library("FEmusic_liked_playlists").completed().getOrNull()
+                    ?.items.orEmpty()
+                    .filterIsInstance<PlaylistItem>()
+                    .filterNot { it.id == "SE" }
                     .filterYoutubeShorts(hideYoutubeShorts)
-                val songs = items.filterIsInstance<SongItem>().map { it.toMediaItem() }
-                val playlists = items.filterIsInstance<PlaylistItem>()
-                if (songs.isNotEmpty() || playlists.isNotEmpty()) {
+                if (accountPlaylists.isNotEmpty()) {
                     folders += RecommendedFolder(
-                        id = "$HOME_SECTION_FOLDER_PREFIX$index",
-                        title = section.title,
-                        subtitle = section.label,
-                        artworkUri = section.thumbnail?.toUri(),
-                        songs = songs,
-                        playlists = playlists,
+                        id = ACCOUNT_PLAYLISTS_FOLDER_ID,
+                        title = context.getString(R.string.your_youtube_playlists),
+                        subtitle = null,
+                        artworkUri = accountPlaylists.first().thumbnail?.toUri(),
+                        songs = emptyList(),
+                        playlists = accountPlaylists,
                     )
                 }
+            }
+
+            var page = YouTube.home().getOrNull()
+            var sectionIndex = 0
+            var continuationsFetched = 0
+            while (page != null) {
+                page.sections.forEach { section ->
+                    val items = section.items
+                        .filterExplicit(hideExplicit)
+                        .filterVideoSongs(hideVideoSongs)
+                        .filterYoutubeShorts(hideYoutubeShorts)
+                    val songs = items.filterIsInstance<SongItem>().map { it.toMediaItem() }
+                    val playlists = items.filterIsInstance<PlaylistItem>()
+                    if (songs.isNotEmpty() || playlists.isNotEmpty()) {
+                        folders += RecommendedFolder(
+                            id = "$HOME_SECTION_FOLDER_PREFIX$sectionIndex",
+                            title = section.title,
+                            subtitle = section.label,
+                            artworkUri = (songs.firstOrNull()?.mediaMetadata?.artworkUri
+                                ?: playlists.firstOrNull()?.thumbnail?.toUri()),
+                            songs = songs,
+                            playlists = playlists,
+                        )
+                    }
+                    sectionIndex++
+                }
+                val continuation = page.continuation
+                if (continuation == null || continuationsFetched >= HOME_CONTINUATIONS) break
+                page = YouTube.home(continuation).getOrNull()
+                continuationsFetched++
             }
         } catch (e: Exception) {
             reportException(e)
@@ -1225,7 +1267,10 @@ constructor(
 
     private companion object {
         const val QUICK_PICKS_FOLDER_ID = "quick_picks"
+        const val FORGOTTEN_FAVORITES_FOLDER_ID = "forgotten_favorites"
+        const val ACCOUNT_PLAYLISTS_FOLDER_ID = "account_playlists"
         const val HOME_SECTION_FOLDER_PREFIX = "section_"
+        const val HOME_CONTINUATIONS = 2
         const val QUICK_PICKS_SIZE = 20
         const val RECOMMENDED_TTL_MS = 10 * 60 * 1000L
     }
