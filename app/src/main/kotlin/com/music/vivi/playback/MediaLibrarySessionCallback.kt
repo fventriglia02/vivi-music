@@ -72,6 +72,7 @@ import com.music.vivi.extensions.filterVideoSongs
 import com.music.vivi.extensions.toEnum
 import com.music.vivi.extensions.toMediaItem
 import com.music.vivi.extensions.toggleRepeatMode
+import com.music.vivi.models.toMediaMetadata
 import com.music.vivi.playback.queues.ListQueue
 import com.music.vivi.playback.queues.Queue
 import com.music.vivi.playback.queues.YouTubePlaylistQueue
@@ -85,6 +86,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -121,6 +127,10 @@ constructor(
     // Keeps browsed lists stable so that what the user sees is what gets queued on tap.
     private val cache = LruCache<String, CachedValue>(CACHE_SIZE)
     private val cacheLocks = ConcurrentHashMap<String, Mutex>()
+
+    // Online songs shown while browsing, so a tap can show the song right away while its radio loads.
+    private val knownSongs = LruCache<String, SongItem>(KNOWN_SONGS_SIZE)
+    private var recentObserverJob: Job? = null
 
     override fun onConnect(
         session: MediaSession,
@@ -232,8 +242,9 @@ constructor(
         page: Int,
         pageSize: Int,
         params: MediaLibraryService.LibraryParams?,
-    ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
-        scope.future(Dispatchers.IO) {
+    ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+        if (parentId == MusicService.RECENT) observeRecent(session)
+        return scope.future(Dispatchers.IO) {
             val children = try {
                 childrenOf(parentId)
             } catch (e: CancellationException) {
@@ -244,6 +255,24 @@ constructor(
             }
             LibraryResult.ofItemList(children.paginate(page, pageSize), params)
         }
+    }
+
+    /** Android Auto caches browsed lists, so Recent must be refreshed when history changes. */
+    private fun observeRecent(session: MediaLibrarySession) {
+        if (recentObserverJob?.isActive == true) return
+        recentObserverJob = scope.launch {
+            combine(
+                database.searchHistory().map { list -> list.take(RECENT_SEARCHES_SIZE).map { it.query } },
+                database.recentlyPlayedSongs(RECENT_SONGS_SIZE).map { list -> list.map { it.id } },
+            ) { searches, songs -> searches to songs }
+                .distinctUntilChanged()
+                .drop(1)
+                .catch { reportException(it) }
+                .collect { (searches, songs) ->
+                    session.notifyChildrenChanged(MusicService.RECENT, searches.size + songs.size, null)
+                }
+        }
+    }
 
     override fun onGetItem(
         session: MediaLibrarySession,
@@ -861,7 +890,10 @@ constructor(
         val topItem = searchSummary(trimmedQuery)?.summaries.orEmpty()
             .firstNotNullOfOrNull { it.items.firstOrNull() }
         val result = when (topItem) {
-            is SongItem -> playRadio(topItem.id)
+            is SongItem -> {
+                knownSongs.put(topItem.id, topItem)
+                playRadio(topItem.id)
+            }
             is AlbumItem -> playYoutubeAlbum(topItem.browseId, null, false)
             is PlaylistItem -> playYoutubePlaylist(topItem.id, null, false)
             is ArtistItem -> (topItem.radioEndpoint ?: topItem.shuffleEndpoint)?.let {
@@ -872,9 +904,60 @@ constructor(
         return result ?: playSongs(trimmedQuery, searchLocalSongs(trimmedQuery), null)
     }
 
-    private suspend fun playRadio(songId: String): MediaItemsWithStartPosition? =
-        startQueue(YouTubeQueue(WatchEndpoint(videoId = songId)), songId)
-            ?: database.song(songId).first()?.let { playSongs(it.song.title, listOf(it), it.id) }
+    /**
+     * Starts the tapped song immediately (so the player never keeps showing the previous track)
+     * and fills in the rest of the radio once YouTube answers.
+     */
+    private suspend fun playRadio(songId: String): MediaItemsWithStartPosition? {
+        val preload = knownSongs.get(songId)?.toMediaMetadata()
+            ?: database.song(songId).first()?.toMediaMetadata()
+        val queue = YouTubeQueue(WatchEndpoint(videoId = songId), preload)
+        if (preload == null) return startQueue(queue, songId)
+
+        withContext(Dispatchers.Main) {
+            service.currentQueue = queue
+            service.queueTitle = null
+            service.radioChips.value = emptyList()
+            service.automixItems.value = emptyList()
+        }
+        scope.launch { extendAroundPreload(queue, songId) }
+        return MediaItemsWithStartPosition(listOf(preload.toMediaItem()), 0, C.TIME_UNSET)
+    }
+
+    private suspend fun extendAroundPreload(queue: Queue, songId: String) {
+        val status = try {
+            withContext(Dispatchers.IO) { queue.getInitialStatus() }
+                .filterExplicit(hideExplicit())
+                .filterVideoSongs(hideVideoSongs())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportException(e)
+            return
+        }
+        val items = status.items
+        if (items.isEmpty()) return
+
+        // The session applies the preload item only after onSetMediaItems has returned.
+        val player = service.player
+        val deadline = SystemClock.elapsedRealtime() + PRELOAD_APPLY_TIMEOUT_MS
+        while (service.currentQueue === queue &&
+            (player.mediaItemCount != 1 || player.currentMediaItem?.mediaId != songId)
+        ) {
+            if (SystemClock.elapsedRealtime() > deadline) return
+            delay(PRELOAD_POLL_MS)
+        }
+        if (service.currentQueue !== queue) return
+
+        status.title?.let { service.queueTitle = it }
+        val index = items.indexOfFirst { it.mediaId == songId }
+        if (index >= 0) {
+            player.addMediaItems(0, items.subList(0, index))
+            player.addMediaItems(items.subList(index + 1, items.size))
+        } else {
+            player.addMediaItems(items)
+        }
+    }
 
     private suspend fun playYoutubeAlbum(
         albumId: String,
@@ -1085,13 +1168,16 @@ constructor(
             )
         }
 
-    private fun SongItem.toPlayableItem(parentId: String, groupTitle: String? = null) = playableMediaItem(
-        "$parentId/$id",
-        title,
-        artists.joinToString { it.name },
-        artwork(thumbnail),
-        groupTitle,
-    )
+    private fun SongItem.toPlayableItem(parentId: String, groupTitle: String? = null): MediaItem {
+        knownSongs.put(id, this)
+        return playableMediaItem(
+            "$parentId/$id",
+            title,
+            artists.joinToString { it.name },
+            artwork(thumbnail),
+            groupTitle,
+        )
+    }
 
     private fun Song.toPlayableItem(parentId: String, groupTitle: String? = null) = playableMediaItem(
         "$parentId/$id",
@@ -1347,6 +1433,9 @@ constructor(
         const val HOME_SECTION_SIZE = 8
         const val RECENT_SEARCHES_SIZE = 8
         const val RECENT_SONGS_SIZE = 30
+        const val KNOWN_SONGS_SIZE = 500
+        const val PRELOAD_APPLY_TIMEOUT_MS = 5_000L
+        const val PRELOAD_POLL_MS = 50L
         const val EXPLORE_GROUP_SIZE = 12
         const val MOODS_SIZE = 40
         const val CHARTS_GROUP_SIZE = 12
