@@ -472,6 +472,8 @@ class MusicService :
     private var crossfadeJob: Job? = null
 
     private lateinit var mediaSession: MediaLibrarySession
+    private lateinit var sessionPlayer: SessionArtworkPlayer
+    private val sessionBitmapLoader by lazy { CoilBitmapLoader(this, scope) }
 
     // Tracks if player has been properly initilized
     private val playerInitialized = MutableStateFlow(false)
@@ -729,9 +731,10 @@ class MusicService :
             toggleStartRadio = ::toggleStartRadio
             toggleLibrary = ::toggleLibrary
         }
+        sessionPlayer = SessionArtworkPlayer(player, sessionBitmapLoader)
         mediaSession =
             MediaLibrarySession
-                .Builder(this, player, mediaLibrarySessionCallback)
+                .Builder(this, sessionPlayer, mediaLibrarySessionCallback)
                 .setSessionActivity(
                     PendingIntent.getActivity(
                         this,
@@ -739,7 +742,7 @@ class MusicService :
                         Intent(this, MainActivity::class.java),
                         PendingIntent.FLAG_IMMUTABLE,
                     ),
-                ).setBitmapLoader(CoilBitmapLoader(this, scope))
+                ).setBitmapLoader(sessionBitmapLoader)
                 .build()
         player.repeatMode = dataStore.get(RepeatModeKey, REPEAT_MODE_OFF)
 
@@ -1154,7 +1157,7 @@ class MusicService :
                 sleepTimer.player = newPlayer
 
                 try {
-                    mediaSession.player = newPlayer
+                    swapSessionPlayer(newPlayer)
                 } catch (e: Exception) {
                     Timber.tag(TAG).e(e, "Failed to swap player in MediaSession")
                 }
@@ -3023,6 +3026,15 @@ class MusicService :
         events: Player.Events,
     ) {
         if (events.containsAny(
+                Player.EVENT_MEDIA_ITEM_TRANSITION,
+                Player.EVENT_PLAYBACK_STATE_CHANGED,
+                Player.EVENT_PLAY_WHEN_READY_CHANGED,
+            ) && ::mediaSession.isInitialized && player === sessionPlayer.delegate
+        ) {
+            mediaLibrarySessionCallback.updateCarBrowsePlayback(mediaSession, player)
+        }
+
+        if (events.containsAny(
                 Player.EVENT_PLAYBACK_STATE_CHANGED,
                 Player.EVENT_PLAY_WHEN_READY_CHANGED,
                 Player.EVENT_TIMELINE_CHANGED,
@@ -4228,6 +4240,8 @@ class MusicService :
         releaseLoudnessEnhancer()
         releaseSecondaryLoudnessEnhancer()
         releaseFadingLoudnessEnhancer()
+        sessionPlayer.stopArtworkUpdates()
+        sessionBitmapLoader.preloadPlaybackArtwork(null)
         mediaSession.release()
         // If the service goes away mid-crossfade, the outgoing (and any not-yet-swapped
         // incoming) player is not `player`, so it would keep playing as an orphan and the
@@ -4271,6 +4285,18 @@ class MusicService :
         releaseExoPlayer(player)
         discordUpdateJob?.cancel()
         super.onDestroy()
+    }
+
+    private fun swapSessionPlayer(player: ExoPlayer) {
+        val replacement = SessionArtworkPlayer(player, sessionBitmapLoader)
+        try {
+            mediaSession.player = replacement
+        } catch (e: Exception) {
+            replacement.stopArtworkUpdates()
+            throw e
+        }
+        sessionPlayer.stopArtworkUpdates()
+        sessionPlayer = replacement
     }
 
     private fun releaseExoPlayer(player: ExoPlayer) {
@@ -5008,7 +5034,7 @@ class MusicService :
         sleepTimer.player = player
 
         try {
-            (mediaSession as MediaSession).player = player
+            swapSessionPlayer(player)
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "Failed to swap player in MediaSession")
         }
@@ -5023,6 +5049,8 @@ class MusicService :
             player.playWhenReady = true
             player.play()
         } catch (_: Exception) {}
+
+        mediaLibrarySessionCallback.updateCarBrowsePlayback(mediaSession, player)
 
         // Refresh or create enhancer if session ID differs or was not yet ready
         if (loudnessEnhancer == null || loudnessEnhancerSessionId != player.audioSessionId) {

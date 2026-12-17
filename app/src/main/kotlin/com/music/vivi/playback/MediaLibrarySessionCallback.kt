@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -69,6 +70,8 @@ constructor(
     val downloadUtil: DownloadUtil,
 ) : MediaLibrarySession.Callback {
     private val scope = CoroutineScope(Dispatchers.Main) + Job()
+    private val carBrowseSongs = mutableMapOf<MediaSession.ControllerInfo, MutableMap<String, Set<String>>>()
+    private var playingSongId: String? = null
     lateinit var service: MusicService
     var toggleLike: () -> Unit = {}
     var toggleStartRadio: () -> Unit = {}
@@ -90,6 +93,37 @@ constructor(
                 .build(),
             connectionResult.availablePlayerCommands,
         )
+    }
+
+    override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+        carBrowseSongs.remove(controller)
+    }
+
+    override fun onUnsubscribe(
+        session: MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        parentId: String,
+    ): ListenableFuture<LibraryResult<Void>> {
+        carBrowseSongs[browser]?.remove(parentId)
+        return super.onUnsubscribe(session, browser, parentId)
+    }
+
+    fun updateCarBrowsePlayback(session: MediaLibrarySession, player: Player) {
+        val currentSongId = player.currentMediaItem?.mediaId?.takeIf {
+            player.playWhenReady &&
+                (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING)
+        }
+        val previousSongId = playingSongId
+        if (previousSongId == currentSongId) return
+
+        playingSongId = currentSongId
+        for ((browser, folders) in carBrowseSongs) {
+            for ((parentId, songs) in folders) {
+                if (previousSongId in songs || currentSongId in songs) {
+                    session.notifyChildrenChanged(browser, parentId, Int.MAX_VALUE, null)
+                }
+            }
+        }
     }
 
     override fun onCustomCommand(
@@ -185,8 +219,8 @@ constructor(
         pageSize: Int,
         params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
-        scope.future(Dispatchers.IO) {
-            val children =
+        scope.future {
+            val children = withContext(Dispatchers.IO) {
                 when (parentId) {
                     MusicService.ROOT -> rootChildren()
 
@@ -316,11 +350,39 @@ constructor(
                             else -> emptyList()
                         }
                 }
+            }
+            val pageItems = children.paginate(page, pageSize)
+            val showPlaybackMarker = session.isAutoCompanionController(browser) &&
+                '/' in parentId &&
+                parentId.substringBefore('/') in setOf(
+                    MusicService.ALBUM,
+                    MusicService.PLAYLIST,
+                    MusicService.YOUTUBE_PLAYLIST,
+                )
+            if (!showPlaybackMarker) {
+                return@future LibraryResult.ofItemList(pageItems, params.withContentStyleHints())
+            }
 
-            LibraryResult.ofItemList(
-                children.paginate(page, pageSize),
-                params.withContentStyleHints(),
-            )
+            carBrowseSongs.getOrPut(browser) { mutableMapOf() }[parentId] =
+                children.mapTo(mutableSetOf()) { it.mediaId.substringAfterLast('/') }
+
+            val playingItem = playingSongId?.let { songId ->
+                children.firstOrNull { it.mediaId == "$parentId/$songId" }
+            }
+            val playingIndex = pageItems.indexOfFirst { it === playingItem }
+            if (playingIndex == -1 || playingItem == null) {
+                return@future LibraryResult.ofItemList(pageItems, params.withContentStyleHints())
+            }
+
+            val displayItems = pageItems.toMutableList()
+            displayItems[playingIndex] = playingItem.buildUpon()
+                .setMediaMetadata(
+                    playingItem.mediaMetadata.buildUpon()
+                        .setTitle(context.getString(R.string.car_playing_song_title, playingItem.mediaMetadata.title))
+                        .build(),
+                )
+                .build()
+            LibraryResult.ofItemList(displayItems, params.withContentStyleHints())
         }
 
     override fun onGetItem(
@@ -686,19 +748,18 @@ constructor(
     )
 
     private suspend fun getMediaItem(mediaId: String): MediaItem? {
+        when (mediaId) {
+            MusicService.SONG, MusicService.ARTIST, MusicService.ALBUM, MusicService.PLAYLIST ->
+                return rootChildren().first { it.mediaId == mediaId }
+        }
+
         val path = mediaId.split("/")
         val type = path.firstOrNull() ?: return null
 
         return when (type) {
             MusicService.ROOT -> rootMediaItem()
 
-            MusicService.SONG -> {
-                if (path.size == 1) {
-                    rootChildren().first { it.mediaId == MusicService.SONG }
-                } else {
-                    database.song(path[1]).first()?.toMediaItem(MusicService.SONG)
-                }
-            }
+            MusicService.SONG -> database.song(path[1]).first()?.toMediaItem(MusicService.SONG)
 
             MusicService.ARTIST -> {
                 val artistId = path.getOrNull(1) ?: return null
