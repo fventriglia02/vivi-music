@@ -1168,6 +1168,7 @@ class MusicService :
                 newPlayer.prepare()
 
                 player = newPlayer
+                mediaLibrarySessionCallback.refreshPlayingIndicator(mediaSession)
                 setupLoudnessEnhancer()
                 applyPrimaryVolume()
                 _playerFlow.value = newPlayer
@@ -3022,6 +3023,13 @@ class MusicService :
         player: Player,
         events: Player.Events,
     ) {
+        if (isRunning && ::mediaSession.isInitialized && events.containsAny(
+                Player.EVENT_MEDIA_ITEM_TRANSITION,
+                Player.EVENT_IS_PLAYING_CHANGED,
+            )
+        ) {
+            mediaLibrarySessionCallback.refreshPlayingIndicator(mediaSession)
+        }
         if (events.containsAny(
                 Player.EVENT_PLAYBACK_STATE_CHANGED,
                 Player.EVENT_PLAY_WHEN_READY_CHANGED,
@@ -5009,6 +5017,7 @@ class MusicService :
 
         try {
             (mediaSession as MediaSession).player = player
+            mediaLibrarySessionCallback.refreshPlayingIndicator(mediaSession)
         } catch (e: Exception) {
             Timber.tag(TAG).e(e, "Failed to swap player in MediaSession")
         }

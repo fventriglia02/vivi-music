@@ -68,6 +68,7 @@ import com.music.vivi.db.entities.Playlist
 import com.music.vivi.db.entities.PlaylistEntity
 import com.music.vivi.db.entities.SearchHistory
 import com.music.vivi.db.entities.Song
+import com.music.vivi.extensions.filterExplicit
 import com.music.vivi.extensions.filterVideoSongs
 import com.music.vivi.extensions.toEnum
 import com.music.vivi.extensions.toMediaItem
@@ -94,6 +95,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
@@ -133,6 +135,13 @@ constructor(
     // Online songs shown while browsing, so a tap can show the song right away while its radio loads.
     private val knownSongs = LruCache<String, SongItem>(KNOWN_SONGS_SIZE)
     private var recentObserverJob: Job? = null
+
+    private data class BrowseSnapshot(val count: Int, val trackIds: Set<String>)
+    private data class SearchSnapshot(val query: String, val items: BrowseSnapshot)
+
+    private val browsedLists = LruCache<String, BrowseSnapshot>(CACHE_SIZE)
+    private val browsedSearches = LruCache<MediaSession.ControllerInfo, SearchSnapshot>(CACHE_SIZE)
+    private var playingTrackId: String? = null
 
     // Search state is only touched on the main thread (session callbacks and [scope]).
     private var pendingSearch: String? = null
@@ -250,20 +259,70 @@ constructor(
         pageSize: Int,
         params: MediaLibraryService.LibraryParams?,
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-        if (parentId == MusicService.RECENT) observeRecent(session)
+        if (parentId == MusicService.RECENT || parentId == MusicService.RECENT_SEARCH) observeRecent(session)
         // Opening a detail page (album, artist, playlist...) also confirms a pending search.
         if ('/' in parentId) commitPendingSearch()
-        return scope.future(Dispatchers.IO) {
-            val children = try {
-                childrenOf(parentId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                reportException(e)
-                emptyList()
+        return scope.future {
+            val (children, snapshot) = withContext(Dispatchers.IO) {
+                val items = try {
+                    childrenOf(parentId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    reportException(e)
+                    emptyList()
+                }
+                items.paginate(page, pageSize) to items.browseSnapshot()
             }
-            LibraryResult.ofItemList(children.paginate(page, pageSize), params)
+            browsedLists.put(parentId, snapshot)
+            val activeId = session.activeTrackId()
+            LibraryResult.ofItemList(children.map { it.withPlayingIndicator(activeId) }, params)
         }
+    }
+
+    private fun MediaLibrarySession.activeTrackId() =
+        player.currentMediaItem?.mediaId?.takeIf { player.isPlaying }
+
+    private fun MediaItem.browseTrackId(): String? = mediaId.substringAfterLast('/')
+        .takeIf {
+            mediaMetadata.isPlayable == true &&
+                it != MusicService.SHUFFLE_ACTION && it != MusicService.RADIO_ACTION &&
+                !mediaId.startsWith("${MusicService.HOME}/")
+        }
+
+    private fun List<MediaItem>.browseSnapshot() =
+        BrowseSnapshot(size, mapNotNullTo(mutableSetOf()) { it.browseTrackId() })
+
+    private fun MediaItem.withPlayingIndicator(activeId: String?): MediaItem {
+        if (activeId == null || browseTrackId() != activeId) return this
+        val extras = Bundle(mediaMetadata.extras ?: Bundle()).apply {
+            putParcelableArrayList(PLAYING_INDICATOR_KEY, arrayListOf(drawableUri(R.drawable.equalizer)))
+        }
+        return buildUpon().setMediaMetadata(mediaMetadata.buildUpon().setExtras(extras).build()).build()
+    }
+
+    fun refreshPlayingIndicator(session: MediaLibrarySession) {
+        val activeId = session.activeTrackId()
+        val previousId = playingTrackId
+        if (activeId == previousId) return
+        playingTrackId = activeId
+
+        fun BrowseSnapshot.isAffected() =
+            (activeId != null && activeId in trackIds) || (previousId != null && previousId in trackIds)
+
+        browsedLists.snapshot().forEach { (parentId, snapshot) ->
+            if (snapshot.isAffected()) session.notifyChildrenChanged(parentId, snapshot.count, null)
+        }
+        browsedSearches.snapshot().forEach { (browser, search) ->
+            if (browser in session.connectedControllers && search.items.isAffected()) {
+                session.notifySearchResultChanged(browser, search.query, search.items.count, null)
+            }
+        }
+    }
+
+    override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
+        browsedSearches.remove(controller)
+        super.onDisconnected(session, controller)
     }
 
     /** Android Auto caches browsed lists, so Recent must be refreshed when history changes. */
@@ -271,14 +330,19 @@ constructor(
         if (recentObserverJob?.isActive == true) return
         recentObserverJob = scope.launch {
             combine(
-                database.searchHistory().map { list -> list.take(RECENT_SEARCHES_SIZE).map { it.query } },
-                database.recentlyPlayedSongs(RECENT_SONGS_SIZE).map { list -> list.map { it.id } },
-            ) { searches, songs -> searches to songs }
+                database.searchHistory()
+                    .distinctUntilChanged()
+                    .onEach { session.notifyChildrenChanged(MusicService.RECENT_SEARCH, it.size, null) }
+                    .map { it.isNotEmpty() }
+                    .distinctUntilChanged(),
+                recentSongs(),
+            ) { hasSearches, songs -> Triple(hasSearches, songs.map { it.id }, recentAlbums(songs)) }
                 .distinctUntilChanged()
                 .drop(1)
                 .catch { reportException(it) }
-                .collect { (searches, songs) ->
-                    session.notifyChildrenChanged(MusicService.RECENT, searches.size + songs.size, null)
+                .collect { (hasSearches, songs, albums) ->
+                    val count = songs.size + albums.size + if (hasSearches) 1 else 0
+                    session.notifyChildrenChanged(MusicService.RECENT, count, null)
                 }
         }
     }
@@ -288,9 +352,9 @@ constructor(
         browser: MediaSession.ControllerInfo,
         mediaId: String,
     ): ListenableFuture<LibraryResult<MediaItem>> =
-        scope.future(Dispatchers.IO) {
-            getMediaItem(mediaId)?.let {
-                LibraryResult.ofItem(it, null)
+        scope.future {
+            withContext(Dispatchers.IO) { getMediaItem(mediaId) }?.let {
+                LibraryResult.ofItem(it.withPlayingIndicator(session.activeTrackId()), null)
             } ?: LibraryResult.ofError(SessionError.ERROR_UNKNOWN)
         }
 
@@ -300,6 +364,7 @@ constructor(
         query: String,
         params: MediaLibraryService.LibraryParams?
     ): ListenableFuture<LibraryResult<Void>> {
+        browsedSearches.remove(browser)
         val trimmedQuery = query.trim()
         if (trimmedQuery.isNotEmpty()) {
             pendingSearch = trimmedQuery
@@ -356,13 +421,13 @@ constructor(
         pageSize: Int,
         params: MediaLibraryService.LibraryParams?
     ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
-        scope.future(Dispatchers.IO) {
+        scope.future {
             val trimmedQuery = query.trim()
             val results = if (trimmedQuery.isEmpty()) {
                 emptyList()
             } else {
                 try {
-                    searchChildren(trimmedQuery)
+                    withContext(Dispatchers.IO) { searchChildren(trimmedQuery) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -370,7 +435,9 @@ constructor(
                     emptyList()
                 }
             }
-            LibraryResult.ofItemList(results.paginate(page, pageSize), params)
+            browsedSearches.put(browser, SearchSnapshot(query, results.browseSnapshot()))
+            val activeId = session.activeTrackId()
+            LibraryResult.ofItemList(results.paginate(page, pageSize).map { it.withPlayingIndicator(activeId) }, params)
         }
 
     override fun onSetMediaItems(
@@ -486,6 +553,8 @@ constructor(
             MusicService.RECENT,
             str(R.string.recent),
             iconUri = drawableUri(R.drawable.history),
+            browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+            playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
         ),
         browsableMediaItem(
             MusicService.LIBRARY,
@@ -501,83 +570,68 @@ constructor(
         ),
     )
 
-    private suspend fun homeChildren(): List<MediaItem> {
-        val hideExplicit = hideExplicit()
-        val hideVideoSongs = hideVideoSongs()
-        val hideYoutubeShorts = hideYoutubeShorts()
-        val items = mutableListOf<MediaItem>()
-
-        val quickPicks = quickPicks()
-        if (quickPicks.isNotEmpty()) {
-            val group = str(R.string.quick_picks)
-            items += playAllQuickPicksItem()
-            items += quickPicks.take(HOME_GROUP_SIZE).map { it.toPlayableItem(MusicService.RADIO, group) }
-        }
-
-        items += cached("home:keep_listening") { keepListeningItems().takeIf { it.isNotEmpty() } }.orEmpty()
-
-        cached("home:forgotten_favorites") {
-            database.forgottenFavorites().first()
-                .filterVideoSongs(hideVideoSongs)
-                .shuffled()
-                .take(HOME_GROUP_SIZE)
-                .takeIf { it.isNotEmpty() }
-        }?.let { songs ->
-            val group = str(R.string.forgotten_favorites)
-            items += songs.map { it.toPlayableItem(MusicService.RADIO, group) }
-        }
-
-        val accountPlaylists = accountPlaylists().filterYoutubeShorts(hideYoutubeShorts)
-        if (accountPlaylists.isNotEmpty()) {
-            val group = str(R.string.your_youtube_playlists)
-            items += accountPlaylists.take(HOME_GROUP_SIZE).map { it.toAutoMediaItem(group) }
-        }
-
-        youtubeHomeSections().forEach { section ->
-            items += section.items
-                .filterExplicit(hideExplicit)
-                .filterVideoSongs(hideVideoSongs)
-                .filterYoutubeShorts(hideYoutubeShorts)
-                .take(HOME_SECTION_SIZE)
-                .map { it.toAutoMediaItem(section.title) }
-        }
-
-        return items
+    private suspend fun localHomeSongs(seen: MutableSet<String>): Pair<List<Song>, List<Song>> {
+        val favorites = cached("home:forgotten_favorites") {
+            database.forgottenFavorites().first().shuffled().takeIf { it.isNotEmpty() }
+        }.orEmpty().filterExplicit(hideExplicit()).filterVideoSongs(hideVideoSongs())
+            .homeSelection(seen) { it.id }
+        val picks = quickPicks().homeSelection(seen) { it.id }
+        return picks to favorites
     }
 
-    private suspend fun keepListeningItems(): List<MediaItem> {
-        val hideVideoSongs = hideVideoSongs()
-        val group = str(R.string.keep_listening)
-        val fromTimeStamp = System.currentTimeMillis() - KEEP_LISTENING_WINDOW_MS
-        val songs = database.mostPlayedSongs(fromTimeStamp, limit = 15, offset = 5).first()
-            .filterVideoSongs(hideVideoSongs)
-            .shuffled()
-            .take(10)
-            .map { it.toPlayableItem(MusicService.RADIO, group) }
-        val albums = database.mostPlayedAlbums(fromTimeStamp, limit = 8, offset = 2).first()
-            .filter { it.album.thumbnailUrl != null }
-            .shuffled()
-            .take(5)
-            .map { it.toBrowsableItem(group) }
-        val artists = database.mostPlayedArtists(fromTimeStamp).first()
-            .filter { it.artist.isYouTubeArtist && it.artist.thumbnailUrl != null }
-            .shuffled()
-            .take(5)
-            .map { it.toBrowsableItem(group) }
-        return (songs + albums + artists).shuffled()
+    private suspend fun homeChildren(): List<MediaItem> = buildList {
+        val seen = recentSongs().first().mapTo(mutableSetOf()) { it.id }
+        val (picks, favorites) = localHomeSongs(seen)
+        val feed = youtubeHomeSections().flatMap { it.items }
+            .filterExplicit(hideExplicit()).filterVideoSongs(hideVideoSongs()).filterYoutubeShorts(hideYoutubeShorts())
+
+        val mixes = feed.filterIsInstance<PlaylistItem>().filter { it.mixId.startsWith("RD") && !it.isEditable }
+        if (mixes.isNotEmpty()) {
+            val saved = database.playlistsByCreateDateAsc().first()
+                .mapNotNullTo(mutableSetOf()) { it.playlist.browseId?.removePrefix("VL") }
+            withTimeoutOrNull(1_500L) { accountPlaylists() }?.let { playlists ->
+                playlists.mapTo(saved) { it.mixId }
+                mixes.homeSelection(saved) { it.mixId }.mapTo(this) { it.mixMediaItem() }
+            }
+        }
+
+        val group = str(R.string.auto_discovery_radio)
+        if (picks.size == HOME_GROUP_SIZE) add(playAllQuickPicksItem())
+        picks.mapTo(this) { it.toPlayableItem(MusicService.RADIO, group) }
+        feed.filterIsInstance<SongItem>().homeSelection(seen, HOME_GROUP_SIZE - picks.size) { it.id }
+            .mapTo(this) { it.toPlayableItem(MusicService.RADIO, group) }
+
+        favorites.mapTo(this) { it.toPlayableItem(MusicService.RADIO, str(R.string.forgotten_favorites)) }
     }
+
+    private val PlaylistItem.mixId get() = id.removePrefix("VL")
+
+    private fun PlaylistItem.mixMediaItem() = playableMediaItem(
+        "${MusicService.HOME}/$mixId",
+        title,
+        author?.name,
+        artwork(thumbnail),
+        str(R.string.auto_mixes),
+    )
+
+    private fun cachedMix(id: String) = peek<List<HomePage.Section>>("home:youtube")
+        ?.asSequence()?.flatMap { it.items }?.filterIsInstance<PlaylistItem>()?.firstOrNull { it.mixId == id }
 
     private suspend fun youtubeHomeSections(): List<HomePage.Section> =
         cached("home:youtube") {
-            val firstPage = YouTube.home().getOrThrow()
+            val firstPage = withTimeoutOrNull(HOME_TIMEOUT_MS) { YouTube.home().getOrThrow() }
+                ?: return@cached null
             val sections = firstPage.sections.toMutableList()
             var continuation = firstPage.continuation
             var fetched = 0
-            while (continuation != null && fetched < HOME_CONTINUATIONS) {
-                val page = YouTube.home(continuation).getOrNull() ?: break
-                sections += page.sections
-                continuation = page.continuation
-                fetched++
+            withTimeoutOrNull(1_000L) {
+                while (continuation != null && fetched < HOME_CONTINUATIONS) {
+                    val token = continuation ?: break
+                    val page = YouTube.home(token).getOrNull() ?: break
+                    sections += page.sections
+                    continuation = page.continuation
+                    fetched++
+                }
             }
             sections.takeIf { it.isNotEmpty() }
         }.orEmpty()
@@ -596,7 +650,7 @@ constructor(
     private suspend fun quickPicks(): List<Song> =
         cached("home:quick_picks") {
             localQuickPicks(hideVideoSongs()).takeIf { it.isNotEmpty() }
-        }.orEmpty()
+        }.orEmpty().filterExplicit(hideExplicit()).filterVideoSongs(hideVideoSongs())
 
     private suspend fun localQuickPicks(hideVideoSongs: Boolean): List<Song> =
         when (context.dataStore.data.first()[QuickPicksKey].toEnum(QuickPicks.QUICK_PICKS)) {
@@ -633,16 +687,42 @@ constructor(
             }
         }
 
-    private suspend fun recentChildren(): List<MediaItem> {
-        val searchGroup = str(R.string.recent_searches)
-        val searches = database.searchHistory().first()
-            .take(RECENT_SEARCHES_SIZE)
-            .map { recentSearchMediaItem(it.query, searchGroup) }
-        val historyGroup = str(R.string.history)
-        val history = database.recentlyPlayedSongs(RECENT_SONGS_SIZE).first()
-            .filterVideoSongs(hideVideoSongs())
-            .map { it.toPlayableItem(MusicService.RADIO, historyGroup) }
-        return searches + history
+    private fun recentSongs() = database.recentlyPlayedSongs(RECENT_SONGS_SIZE)
+        .map { it.filterVideoSongs(hideVideoSongs()) }
+
+    private data class RecentAlbum(val id: String, val title: String, val thumbnailUrl: String?)
+
+    private fun recentAlbums(songs: List<Song>) = songs.asSequence()
+        .mapNotNull { track ->
+            // Local album navigation requires a song_album_map relation. YouTube can open by ID alone.
+            val id = track.album?.id
+                ?: track.song.albumId?.takeIf { it.startsWith(YOUTUBE_ALBUM_PREFIX) }
+                ?: return@mapNotNull null
+            val title = track.album?.title ?: track.song.albumName ?: return@mapNotNull null
+            if (id.isBlank() || title.isBlank()) return@mapNotNull null
+            RecentAlbum(id, title, track.album?.thumbnailUrl ?: track.thumbnailUrl)
+        }
+        .distinctBy { it.id }
+        .take(RECENT_ALBUMS_SIZE)
+        .toList()
+
+    private suspend fun recentChildren(): List<MediaItem> = buildList {
+        if (database.searchHistory().first().isNotEmpty()) add(recentSearchFolder())
+        val songs = recentSongs().first()
+        val albumGroup = str(R.string.albums)
+        recentAlbums(songs).forEach { album ->
+            add(
+                browsableMediaItem(
+                    albumMediaId(album.id),
+                    album.title,
+                    iconUri = artwork(album.thumbnailUrl) ?: drawableUri(R.drawable.album),
+                    mediaType = MediaMetadata.MEDIA_TYPE_ALBUM,
+                    groupTitle = albumGroup,
+                ),
+            )
+        }
+        val songGroup = str(R.string.songs)
+        songs.mapTo(this) { it.toPlayableItem(MusicService.RADIO, songGroup) }
     }
 
     private suspend fun libraryChildren(): List<MediaItem> = listOf(
@@ -902,6 +982,11 @@ constructor(
     // region Playback
 
     private suspend fun playMediaId(mediaId: String): MediaItemsWithStartPosition? {
+        if ('/' !in mediaId) {
+            val isTrack = YOUTUBE_VIDEO_ID.matches(mediaId) || knownSongs.get(mediaId) != null ||
+                database.song(mediaId).first() != null
+            return if (isTrack) playRadio(mediaId) else null
+        }
         val path = mediaId.split("/")
         val id = path.getOrNull(1) ?: return null
         val target = path.getOrNull(2)
@@ -912,7 +997,18 @@ constructor(
             MusicService.RADIO -> playRadio(id)
 
             MusicService.HOME ->
-                if (id == QUICK_PICKS_ID) playSongs(str(R.string.quick_picks), quickPicks(), null) else null
+                when {
+                    id == QUICK_PICKS_ID -> {
+                        val seen = recentSongs().first().mapTo(mutableSetOf()) { it.id }
+                        val (picks, _) = localHomeSongs(seen)
+                        playSongs(str(R.string.auto_discovery_radio), picks, null)
+                    }
+                    id.startsWith("RD") -> {
+                        val endpoint = cachedMix(id)?.playEndpoint ?: WatchEndpoint(playlistId = id)
+                        startQueue(YouTubeQueue(endpoint), null)
+                    }
+                    else -> null
+                }
 
             MusicService.SONG -> playSongs(str(R.string.songs), database.songsByCreateDateAsc().first(), id)
 
@@ -1137,8 +1233,14 @@ constructor(
 
     private suspend fun getMediaItem(mediaId: String): MediaItem? {
         if (mediaId == MusicService.ROOT) return rootMediaItem()
+        if (mediaId == MusicService.RECENT_SEARCH) return recentSearchFolder()
         rootChildren().firstOrNull { it.mediaId == mediaId }?.let { return it }
         libraryChildren().firstOrNull { it.mediaId == mediaId }?.let { return it }
+
+        if ('/' !in mediaId) {
+            return knownSongs.get(mediaId)?.toPlayableItem(MusicService.RADIO)
+                ?: database.song(mediaId).first()?.toPlayableItem(MusicService.RADIO)
+        }
 
         val path = mediaId.split("/")
         val parentId = mediaId.substringBeforeLast("/")
@@ -1149,9 +1251,11 @@ constructor(
         val id = path.getOrNull(1) ?: return null
 
         return when (path[0]) {
-            MusicService.HOME -> if (id == QUICK_PICKS_ID) playAllQuickPicksItem() else null
+            MusicService.HOME -> if (id == QUICK_PICKS_ID) playAllQuickPicksItem() else cachedMix(id)?.mixMediaItem()
             MusicService.RECENT_SEARCH -> recentSearchMediaItem(Uri.decode(id))
-            MusicService.RADIO -> database.song(id).first()?.toPlayableItem(MusicService.RADIO)
+            MusicService.RADIO -> (knownSongs.get(id)?.toPlayableItem(MusicService.RADIO)
+                ?: database.song(id).first()?.toPlayableItem(MusicService.RADIO))
+                ?.buildUpon()?.setMediaId(mediaId)?.build()
             MusicService.SONG, MusicService.SEARCH -> database.song(path.last()).first()?.toPlayableItem(parentId)
             MusicService.YOUTUBE_BROWSE -> {
                 val browseId = Uri.decode(id)
@@ -1164,7 +1268,8 @@ constructor(
                 )
             }
             else -> if (path.size > 2) {
-                database.song(path.last()).first()?.toPlayableItem(parentId)
+                knownSongs.get(path.last())?.toPlayableItem(parentId)
+                    ?: database.song(path.last()).first()?.toPlayableItem(parentId)
             } else {
                 collectionMediaItem(path[0], id)
             }
@@ -1237,7 +1342,7 @@ constructor(
     private fun SongItem.toPlayableItem(parentId: String, groupTitle: String? = null): MediaItem {
         knownSongs.put(id, this)
         return playableMediaItem(
-            "$parentId/$id",
+            songMediaId(parentId, id),
             title,
             artists.joinToString { it.name },
             artwork(thumbnail),
@@ -1246,15 +1351,22 @@ constructor(
     }
 
     private fun Song.toPlayableItem(parentId: String, groupTitle: String? = null) = playableMediaItem(
-        "$parentId/$id",
+        songMediaId(parentId, id),
         song.title,
         artists.joinToString { it.name },
         artwork(song.thumbnailUrl),
         groupTitle,
     )
 
+    // Radio items have the same ID as the player; other songs retain the path used to build their queue.
+    private fun songMediaId(parentId: String, id: String) =
+        if (parentId == MusicService.RADIO) id else "$parentId/$id"
+
+    private fun albumMediaId(id: String) =
+        if (id.startsWith(YOUTUBE_ALBUM_PREFIX)) "${MusicService.YOUTUBE_ALBUM}/$id" else "${MusicService.ALBUM}/$id"
+
     private fun Album.toBrowsableItem(groupTitle: String? = null) = browsableMediaItem(
-        if (id.startsWith(YOUTUBE_ALBUM_PREFIX)) "${MusicService.YOUTUBE_ALBUM}/$id" else "${MusicService.ALBUM}/$id",
+        albumMediaId(id),
         album.title,
         subtitle = artists.joinToString { it.name },
         iconUri = artwork(album.thumbnailUrl),
@@ -1296,12 +1408,18 @@ constructor(
         mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST,
     )
 
-    private fun recentSearchMediaItem(query: String, groupTitle: String? = null) = browsableMediaItem(
+    private fun recentSearchFolder() = browsableMediaItem(
+        MusicService.RECENT_SEARCH,
+        str(R.string.recent_searches),
+        iconUri = drawableUri(R.drawable.search),
+        browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+    )
+
+    private fun recentSearchMediaItem(query: String) = browsableMediaItem(
         "${MusicService.RECENT_SEARCH}/${Uri.encode(query)}",
         query,
         iconUri = drawableUri(R.drawable.search),
-        singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_LIST_ITEM,
-        groupTitle = groupTitle,
+        singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
     )
 
     private fun browseMediaId(browseId: String, params: String?) =
@@ -1312,7 +1430,7 @@ constructor(
         str(R.string.play_all),
         str(R.string.quick_picks),
         drawableUri(R.drawable.play),
-        str(R.string.quick_picks),
+        str(R.string.auto_discovery_radio),
     )
 
     private fun shuffleMediaItem(parentId: String) = playableMediaItem(
@@ -1491,13 +1609,14 @@ constructor(
     // endregion
 
     private companion object {
+        const val PLAYING_INDICATOR_KEY = "androidx.car.app.mediaextensions.KEY_TINTABLE_INDICATOR_ICON_URI_LIST"
+        val YOUTUBE_VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
         const val QUICK_PICKS_ID = "quick_picks"
         const val QUICK_PICKS_SIZE = 20
         const val YOUTUBE_ALBUM_PREFIX = "MPREb"
         const val HOME_CONTINUATIONS = 2
-        const val HOME_GROUP_SIZE = 12
-        const val HOME_SECTION_SIZE = 8
-        const val RECENT_SEARCHES_SIZE = 8
+        const val HOME_TIMEOUT_MS = 3500L
+        const val RECENT_ALBUMS_SIZE = 6
         const val RECENT_SONGS_SIZE = 30
         const val KNOWN_SONGS_SIZE = 500
         const val PRELOAD_APPLY_TIMEOUT_MS = 5_000L
@@ -1515,6 +1634,13 @@ constructor(
         const val ARTWORK_SIZE = 544
         const val CACHE_SIZE = 64
         const val CACHE_TTL_MS = 10 * 60 * 1000L
-        const val KEEP_LISTENING_WINDOW_MS = 14L * 24 * 60 * 60 * 1000
     }
 }
+
+private const val HOME_GROUP_SIZE = 4
+
+internal fun <T> List<T>.homeSelection(
+    seen: MutableSet<String>,
+    limit: Int = HOME_GROUP_SIZE,
+    id: (T) -> String,
+): List<T> = asSequence().filter { seen.add(id(it)) }.take(limit).toList()

@@ -1371,6 +1371,8 @@
     <string name="update_preferences_automatic">Automatic</string>
 
     <!-- Android Auto -->
+    <string name="auto_mixes">Mixes for you</string>
+    <string name="auto_discovery_radio">Discover with radio</string>
     <string name="recent">Recent</string>
     <string name="recent_searches">Recent searches</string>
     <string name="videos">Videos</string>
